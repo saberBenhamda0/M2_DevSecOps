@@ -267,8 +267,7 @@ pipeline {
 
                 stage('Argo CD sync') {
                     steps {
-                        withCredentials([file(credentialsId: 'kube-config-for-staging', variable: 'KUBECONFIG')]) {
-                            sh '''
+                        withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {                            sh '''
                                 kubectl config set-context --current --namespace=argocd
                                 argocd app sync "$ARGOCD_APP" --core
                                 argocd app wait "$ARGOCD_APP" --sync --health --timeout 300 --core
