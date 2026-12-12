@@ -244,28 +244,26 @@ pipeline {
                 // ------------------------------------------------------------------
                 // 4. Deploy (GitOps)
                 // ------------------------------------------------------------------
-                // stage('Update GitOps manifests') {
-                //     steps {
-                //         withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
-                //             sh '''
-                //                 set -e
-                //                 for e in dev staging; do
-                //                     f="$K8S_DIR/overlays/$e/deployment.yaml"
-                //                     sed -i "s#\\(image: $DOCKER_HUB_USERNAME/$IMAGE_NAME:\\).*#\\1$BUILD_NUMBER#" "$f"
-                //                     git add "$f"
-                //                 done
-                //                 git config user.email "saberbenhamda0@gmail.com"
-                //                 git config user.name "jenkins-ci"
-                //                 if git diff --cached --quiet; then
-                //                     echo "No manifest change"
-                //                 else
-                //                     git commit -m "ci: update $IMAGE_NAME image to $BUILD_NUMBER [skip ci]"
-                //                     git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git" HEAD:main
-                //                 fi
-                //             '''
-                //         }
-                //     }
-                // }
+                stage('Update GitOps manifests') {
+                    steps {
+                        withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
+                            sh '''
+                                set -e
+                                f="$K8S_DIR/prod.yaml"
+                                sed -i "s#\\(image: $DOCKER_HUB_USERNAME/$IMAGE_NAME:\\).*#\\1$BUILD_NUMBER#" "$f"
+                                git add "$f"
+                                git config user.email "saberbenhamda0@gmail.com"
+                                git config user.name "jenkins-ci"
+                                if git diff --cached --quiet; then
+                                    echo "No manifest change"
+                                else
+                                    git commit -m "ci: update $IMAGE_NAME image to $BUILD_NUMBER [skip ci]"
+                                    git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git" HEAD:main
+                                fi
+                            '''
+                        }
+                    }
+                }
 
                 // stage('Argo CD sync (optional)') {
                 //     when { expression { params.ARGOCD_SERVER?.trim() ? true : false } }
