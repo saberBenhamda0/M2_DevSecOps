@@ -1,0 +1,345 @@
+// Jenkinsfile - DevSecOps MVP (single pipeline, runs on the Jenkins built-in node)
+// Location in repo: jenkins/Jenkinsfile
+// Job type: "Pipeline script from SCM", repo monolithic-devops-project, Script Path = jenkins/Jenkinsfile
+//
+// Flow:
+//   Checkout -> Gitleaks -> Semgrep -> Trivy (fs) -> Checkov -> [Snyk] -> Terraform validate
+//   -> Unit tests -> Docker build -> Trivy (image) -> Syft SBOM -> Push -> Cosign sign/attest/verify
+//   -> GitOps manifest update -> [Argo CD sync] -> [kube-bench] -> [Prowler] -> HTML audit report
+//
+// MVP behaviour: scanners REPORT but do not fail the build (ENFORCE_GATES=false).
+// Set ENFORCE_GATES=true once findings are triaged, and the gates start blocking.
+
+pipeline {
+    agent any
+
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    triggers {
+        githubPush()
+    }
+
+    parameters {
+        booleanParam(name: 'ENFORCE_GATES',  defaultValue: false, description: 'Fail the build on HIGH/CRITICAL findings')
+        booleanParam(name: 'RUN_SNYK',       defaultValue: false, description: 'Run Snyk Code (needs credential synk_token)')
+        booleanParam(name: 'RUN_KUBE_BENCH', defaultValue: true,  description: 'Run kube-bench in the cluster (needs credential kube-config-for-staging)')
+        booleanParam(name: 'RUN_PROWLER',    defaultValue: false, description: 'Run Prowler (needs AWS credentials in the environment; of little use on Floci)')
+        string(name: 'ARGOCD_SERVER', defaultValue: '', description: 'Argo CD host:port reachable from this VM. Empty = skip the sync stage')
+        string(name: 'ARGOCD_APP',    defaultValue: 'staging-backend-manga2you', description: 'Argo CD application to sync')
+        string(name: 'APP_DIR',       defaultValue: 'fast-api', description: 'Application folder (contains Dockerfile and tests)')
+    }
+
+    environment {
+        // ---- adjust to your repo ----
+        APP_DIR             = "${params.APP_DIR}"
+        TF_DIR              = 'terraform'
+        K8S_DIR             = 'infrastructure'
+        GITHUB_REPO         = 'saberBenhamda0/M2_DevSecOps'
+        DOCKER_HUB_USERNAME = 'saberbenhamda0'
+        IMAGE_NAME          = 'basic_backend'
+        IMAGE_REPO          = "${DOCKER_HUB_USERNAME}/${IMAGE_NAME}"
+
+        // ---- gate behaviour derived from the ENFORCE_GATES parameter ----
+        SCAN_EXIT           = "${params.ENFORCE_GATES ? '1' : '0'}"
+        CHECKOV_SOFT        = "${params.ENFORCE_GATES ? '' : '--soft-fail'}"
+        SEMGREP_ERR         = "${params.ENFORCE_GATES ? '--error' : ''}"
+
+        ARGOCD_SERVER       = "${params.ARGOCD_SERVER}"
+        ARGOCD_APP          = "${params.ARGOCD_APP}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                deleteDir()
+                checkout scm
+                sh 'mkdir -p reports'
+                script {
+                    // The GitOps commit made by this pipeline carries "[skip ci]" so it does not trigger itself.
+                    env.SKIP_CI = sh(
+                        script: 'git log -1 --pretty=%B | grep -qF "[skip ci]" && echo true || echo false',
+                        returnStdout: true
+                    ).trim()
+                    if (env.SKIP_CI == 'true') {
+                        echo 'Last commit is a CI commit ([skip ci]): nothing to do.'
+                        currentBuild.result = 'NOT_BUILT'
+                    }
+                }
+            }
+        }
+
+        stage('DevSecOps') {
+            when { expression { env.SKIP_CI != 'true' } }
+            stages {
+
+                // ------------------------------------------------------------------
+                // 1. Static security scans
+                // ------------------------------------------------------------------
+                stage('Secrets scan (Gitleaks)') {
+                    steps {
+                        sh '''
+                            gitleaks detect --source . --redact \
+                                --report-format json --report-path reports/gitleaks.json \
+                                --exit-code "$SCAN_EXIT"
+                        '''
+                    }
+                    post { failure { script { notify("Gitleaks found secrets in ${env.JOB_NAME} #${env.BUILD_NUMBER}") } } }
+                }
+
+                stage('SAST (Semgrep)') {
+                    steps {
+                        sh '''
+                            semgrep scan --config p/default --config p/python --metrics=off \
+                                --exclude .venv --exclude node_modules \
+                                $SEMGREP_ERR --json --output reports/semgrep.json .
+                        '''
+                    }
+                }
+
+                stage('Dependencies / filesystem scan (Trivy)') {
+                    steps {
+                        sh '''
+                            trivy fs --severity HIGH,CRITICAL --scanners vuln,secret \
+                                --skip-dirs .venv --skip-dirs node_modules \
+                                --format json --output reports/trivy-fs.json \
+                                --exit-code "$SCAN_EXIT" "$APP_DIR"
+                        '''
+                    }
+                }
+
+                stage('IaC scan (Checkov)') {
+                    steps {
+                        sh '''
+                            checkov -d "$TF_DIR" -d "$K8S_DIR" --compact $CHECKOV_SOFT \
+                                -o cli -o json --output-file-path reports/checkov
+                        '''
+                    }
+                }
+
+                stage('SAST (Snyk Code, optional)') {
+                    when { expression { params.RUN_SNYK } }
+                    steps {
+                        withCredentials([string(credentialsId: 'synk_token', variable: 'SNYK_TOKEN')]) {
+                            sh '''
+                                cd "$APP_DIR"
+                                snyk auth "$SNYK_TOKEN"
+                                snyk code test --severity-threshold=high --json-file-output=../reports/snyk-code.json \
+                                    || [ "$SCAN_EXIT" = "0" ]
+                            '''
+                        }
+                    }
+                }
+
+                stage('Terraform validate') {
+                    steps {
+                        sh '''
+                            cd "$TF_DIR"
+                            terraform fmt -check -recursive || echo "WARNING: terraform fmt reports differences"
+                            terraform init -backend=false -input=false
+                            terraform validate -json > ../reports/terraform-validate.json \
+                                || [ "$SCAN_EXIT" = "0" ]
+                        '''
+                    }
+                }
+
+                // ------------------------------------------------------------------
+                // 2. Tests
+                // ------------------------------------------------------------------
+                stage('Unit tests') {
+                    steps {
+                        sh '''#!/bin/bash
+                            cd "$APP_DIR"
+                            python3 -m venv .venv
+                            . .venv/bin/activate
+                            pip install --quiet --upgrade pip
+                            if [ -f requirements.txt ]; then pip install --quiet -r requirements.txt; fi
+                            pip install --quiet pytest pytest-cov httpx
+                            set +e
+                            pytest --junitxml=../reports/pytest.xml
+                            rc=$?
+                            if [ "$rc" -eq 5 ]; then echo "No tests collected"; rc=0; fi
+                            exit $rc
+                        '''
+                    }
+                    post { failure { script { notify("Unit tests FAILED for ${env.JOB_NAME} #${env.BUILD_NUMBER}") } } }
+                }
+
+                // ------------------------------------------------------------------
+                // 3. Image: build, scan, SBOM, push, sign
+                // ------------------------------------------------------------------
+                stage('Build image') {
+                    steps {
+                        sh '''
+                            docker build \
+                                --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+                                -t "$IMAGE_NAME:$BUILD_NUMBER" "$APP_DIR"
+                        '''
+                    }
+                }
+
+                stage('Image scan (Trivy)') {
+                    steps {
+                        sh '''
+                            trivy image --severity HIGH,CRITICAL --ignore-unfixed \
+                                --format json --output reports/trivy-image.json \
+                                --exit-code "$SCAN_EXIT" "$IMAGE_NAME:$BUILD_NUMBER"
+                        '''
+                    }
+                }
+
+                stage('SBOM (Syft)') {
+                    steps {
+                        sh '''
+                            syft "docker:$IMAGE_NAME:$BUILD_NUMBER" \
+                                -o cyclonedx-json=reports/sbom.cdx.json \
+                                -o spdx-json=reports/sbom.spdx.json
+                        '''
+                    }
+                }
+
+                stage('Push image') {
+                    steps {
+                        withCredentials([string(credentialsId: 'DOCKERHUB_TOKEN', variable: 'DOCKERHUB_TOKEN')]) {
+                            sh '''
+                                echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKER_HUB_USERNAME" --password-stdin
+                                docker tag "$IMAGE_NAME:$BUILD_NUMBER" "$IMAGE_REPO:$BUILD_NUMBER"
+                                docker push "$IMAGE_REPO:$BUILD_NUMBER"
+                            '''
+                        }
+                        script {
+                            // sign by digest, not by tag
+                            env.IMAGE_REF = sh(
+                                script: 'docker inspect --format="{{index .RepoDigests 0}}" "$IMAGE_REPO:$BUILD_NUMBER"',
+                                returnStdout: true
+                            ).trim()
+                            echo "Pushed: ${env.IMAGE_REF}"
+                            writeFile file: 'reports/image-ref.txt', text: env.IMAGE_REF
+                        }
+                    }
+                }
+
+                stage('Sign, attest and verify (Cosign)') {
+                    steps {
+                        withCredentials([
+                            file(credentialsId: 'cosign-private-key', variable: 'COSIGN_KEY'),
+                            string(credentialsId: 'cosign-password', variable: 'COSIGN_PASSWORD')
+                        ]) {
+                            sh '''
+                                cosign sign --yes --key "$COSIGN_KEY" "$IMAGE_REF"
+                                cosign attest --yes --key "$COSIGN_KEY" --type cyclonedx \
+                                    --predicate reports/sbom.cdx.json "$IMAGE_REF"
+                                cosign public-key --key "$COSIGN_KEY" > reports/cosign.pub
+                                cosign verify --key reports/cosign.pub "$IMAGE_REF" > reports/cosign-verify.json
+                                echo "signed and verified: $IMAGE_REF" > reports/cosign-status.txt
+                            '''
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------------------
+                // 4. Deploy (GitOps)
+                // ------------------------------------------------------------------
+                stage('Update GitOps manifests') {
+                    steps {
+                        withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
+                            sh '''
+                                set -e
+                                for e in dev staging; do
+                                    f="$K8S_DIR/overlays/$e/deployment.yaml"
+                                    sed -i "s#\\(image: $DOCKER_HUB_USERNAME/$IMAGE_NAME:\\).*#\\1$BUILD_NUMBER#" "$f"
+                                    git add "$f"
+                                done
+                                git config user.email "saberbenhamda0@gmail.com"
+                                git config user.name "jenkins-ci"
+                                if git diff --cached --quiet; then
+                                    echo "No manifest change"
+                                else
+                                    git commit -m "ci: update $IMAGE_NAME image to $BUILD_NUMBER [skip ci]"
+                                    git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git" HEAD:main
+                                fi
+                            '''
+                        }
+                    }
+                }
+
+                stage('Argo CD sync (optional)') {
+                    when { expression { params.ARGOCD_SERVER?.trim() ? true : false } }
+                    steps {
+                        withCredentials([
+                            string(credentialsId: 'ARGOCD_USERNAME', variable: 'ARGOCD_USERNAME'),
+                            string(credentialsId: 'ARGOCD_PASSWORD', variable: 'ARGOCD_PASSWORD')
+                        ]) {
+                            sh '''
+                                argocd login "$ARGOCD_SERVER" --username "$ARGOCD_USERNAME" \
+                                    --password "$ARGOCD_PASSWORD" --insecure --grpc-web
+                                argocd app sync "$ARGOCD_APP"
+                                argocd app wait "$ARGOCD_APP" --sync --health --timeout 300
+                            '''
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------------------
+                // 5. Compliance (never blocks the MVP: stage turns UNSTABLE on failure)
+                // ------------------------------------------------------------------
+                stage('Cluster compliance (kube-bench)') {
+                    when { expression { params.RUN_KUBE_BENCH } }
+                    steps {
+                        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                            withCredentials([file(credentialsId: 'kube-config-for-staging', variable: 'KUBECONFIG')]) {
+                                sh '''
+                                    kubectl delete job kube-bench --ignore-not-found
+                                    kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml
+                                    kubectl wait --for=condition=complete job/kube-bench --timeout=180s
+                                    kubectl logs job/kube-bench > reports/kube-bench.txt
+                                    kubectl delete job kube-bench --ignore-not-found
+                                '''
+                            }
+                        }
+                    }
+                }
+
+                stage('AWS compliance (Prowler, optional)') {
+                    when { expression { params.RUN_PROWLER } }
+                    steps {
+                        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                            // Prowler exits non-zero when it has failed checks; that is expected.
+                            sh 'prowler aws -M json-ocsf html -o reports/prowler --no-banner'
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // Audit report is built even when an earlier stage failed
+            script {
+                try {
+                    sh '/opt/security-tools/bin/python jenkins/generate_report.py reports reports/audit-report.html'
+                } catch (e) {
+                    echo "Audit report not generated: ${e.message}"
+                }
+            }
+            archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+            sh 'docker logout || true'
+        }
+        success { script { notify("Pipeline OK: ${env.JOB_NAME} #${env.BUILD_NUMBER}") } }
+        failure { script { notify("Pipeline FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}") } }
+    }
+}
+
+// Slack is optional: a missing plugin or config must never break the build.
+def notify(String msg) {
+    try {
+        slackSend(channel: '#all-manga2you', message: msg)
+    } catch (e) {
+        echo "Slack notification skipped: ${e.message}"
+    }
+}
