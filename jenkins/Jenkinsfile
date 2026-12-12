@@ -266,15 +266,21 @@ pipeline {
                 // }
 
                 stage('Argo CD sync') {
-                    steps {
-                        withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {                            sh '''
-                                kubectl config set-context --current --namespace=argocd
-                                argocd app sync "$ARGOCD_APP" --core
-                                argocd app wait "$ARGOCD_APP" --sync --health --timeout 300 --core
-                            '''
+                        steps {
+                            withCredentials([file(credentialsId: 'kube-config-for-staging', variable: 'KUBECONFIG_SRC')]) {
+                                sh '''
+                                    export KUBECONFIG="$(mktemp)"
+                                    trap 'rm -f "$KUBECONFIG"' EXIT
+                                    cp "$KUBECONFIG_SRC" "$KUBECONFIG"
+                                    chmod 600 "$KUBECONFIG"
+
+                                    kubectl config set-context --current --namespace=argocd
+                                    argocd app sync "$ARGOCD_APP" --core
+                                    argocd app wait "$ARGOCD_APP" --sync --health --timeout 300 --core
+                                '''
+                            }
                         }
                     }
-                }
 
                 // // ------------------------------------------------------------------
                 // // 5. Compliance (never blocks the MVP: stage turns UNSTABLE on failure)
