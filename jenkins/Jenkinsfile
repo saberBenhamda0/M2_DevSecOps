@@ -241,29 +241,29 @@ pipeline {
                     }
                 }
 
-                // ------------------------------------------------------------------
-                // 4. Deploy (GitOps)
-                // ------------------------------------------------------------------
-                stage('Update GitOps manifests') {
-                    steps {
-                        withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
-                            sh '''
-                                set -e
-                                f="$K8S_DIR/prod.yaml"
-                                sed -i "s#\\(image: $DOCKER_HUB_USERNAME/$IMAGE_NAME:\\).*#\\1$BUILD_NUMBER#" "$f"
-                                git add "$f"
-                                git config user.email "saberbenhamda0@gmail.com"
-                                git config user.name "jenkins-ci"
-                                if git diff --cached --quiet; then
-                                    echo "No manifest change"
-                                else
-                                    git commit -m "ci: update $IMAGE_NAME image to $BUILD_NUMBER [skip ci]"
-                                    git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git" HEAD:main
-                                fi
-                            '''
-                        }
-                    }
-                }
+                // // ------------------------------------------------------------------
+                // // 4. Deploy (GitOps)
+                // // ------------------------------------------------------------------
+                // stage('Update GitOps manifests') {
+                //     steps {
+                //         withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
+                //             sh '''
+                //                 set -e
+                //                 f="$K8S_DIR/prod.yaml"
+                //                 sed -i "s#\\(image: $DOCKER_HUB_USERNAME/$IMAGE_NAME:\\).*#\\1$BUILD_NUMBER#" "$f"
+                //                 git add "$f"
+                //                 git config user.email "saberbenhamda0@gmail.com"
+                //                 git config user.name "jenkins-ci"
+                //                 if git diff --cached --quiet; then
+                //                     echo "No manifest change"
+                //                 else
+                //                     git commit -m "ci: update $IMAGE_NAME image to $BUILD_NUMBER [skip ci]"
+                //                     git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git" HEAD:main
+                //                 fi
+                //             '''
+                //         }
+                //     }
+                // }
 
                 stage('Argo CD sync') {
                     steps {
@@ -279,32 +279,32 @@ pipeline {
                 // // ------------------------------------------------------------------
                 // // 5. Compliance (never blocks the MVP: stage turns UNSTABLE on failure)
                 // // ------------------------------------------------------------------
-                // stage('Cluster compliance (kube-bench)') {
-                //     when { expression { params.RUN_KUBE_BENCH } }
-                //     steps {
-                //         catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                //             withCredentials([file(credentialsId: 'kube-config-for-staging', variable: 'KUBECONFIG')]) {
-                //                 sh '''
-                //                     kubectl delete job kube-bench --ignore-not-found
-                //                     kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml
-                //                     kubectl wait --for=condition=complete job/kube-bench --timeout=180s
-                //                     kubectl logs job/kube-bench > reports/kube-bench.txt
-                //                     kubectl delete job kube-bench --ignore-not-found
-                //                 '''
-                //             }
-                //         }
-                //     }
-                // }
+                stage('Cluster compliance (kube-bench)') {
+                    when { expression { params.RUN_KUBE_BENCH } }
+                    steps {
+                        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                            withCredentials([file(credentialsId: 'k3s-kubeconfig', variable: 'KUBECONFIG')]) {
+                                sh '''
+                                    kubectl delete job kube-bench --ignore-not-found
+                                    kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml
+                                    kubectl wait --for=condition=complete job/kube-bench --timeout=180s
+                                    kubectl logs job/kube-bench > reports/kube-bench.txt
+                                    kubectl delete job kube-bench --ignore-not-found
+                                '''
+                            }
+                        }
+                    }
+                }
 
-                // stage('AWS compliance (Prowler, optional)') {
-                //     when { expression { params.RUN_PROWLER } }
-                //     steps {
-                //         catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                //             // Prowler exits non-zero when it has failed checks; that is expected.
-                //             sh 'prowler aws -M json-ocsf html -o reports/prowler --no-banner'
-                //         }
-                //     }
-                // }
+                stage('AWS compliance (Prowler, optional)') {
+                    when { expression { params.RUN_PROWLER } }
+                    steps {
+                        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                            // Prowler exits non-zero when it has failed checks; that is expected.
+                            sh 'prowler aws -M json-ocsf html -o reports/prowler --no-banner'
+                        }
+                    }
+                }
             }
         }
     }
