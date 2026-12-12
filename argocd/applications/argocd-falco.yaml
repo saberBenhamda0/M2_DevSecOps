@@ -1,0 +1,52 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: falco
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://falcosecurity.github.io/charts
+    chart: falco
+    targetRevision: 4.*   # pin an exact version once it works
+    helm:
+      values: |
+        # Modern eBPF: needs host kernel 5.8+ with BTF (/sys/kernel/btf/vmlinux)
+        driver:
+          kind: modern_ebpf
+
+        # k3s keeps containerd's socket in a non-standard place.
+        # Without this, alerts have no container / pod names.
+        collectors:
+          containerd:
+            enabled: true
+            socket: /run/k3s/containerd/containerd.sock
+
+        # JSON alerts on stdout (kubectl logs). Falcosidekick forwarding is wired
+        # automatically by the chart when falcosidekick.enabled is true.
+        falco:
+          json_output: true
+
+        falcosidekick:
+          enabled: true
+          webui:
+            enabled: true
+            redis:
+              storageEnabled: false   # no PVC: avoids a Pending Redis pod on the emulator
+
+        tty: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: falco
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+    automated:
+      selfHeal: true
+      prune: true
+    retry:
+      limit: 5
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

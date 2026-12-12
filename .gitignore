@@ -1,0 +1,14 @@
+dockerfiles
+jenkins
+dockerfiles
+.env
+cleaning
+.terraform.lock.hcl
+terraform.tfstate
+*.backup
+vault/scripts
+.terraform
+test_argocd
+txt.txt
+logs-cron-job-secret.yaml
+local.tfvars
