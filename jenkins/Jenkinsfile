@@ -29,7 +29,7 @@ pipeline {
         booleanParam(name: 'RUN_KUBE_BENCH', defaultValue: true,  description: 'Run kube-bench in the cluster (needs credential kube-config-for-staging)')
         booleanParam(name: 'RUN_PROWLER',    defaultValue: false, description: 'Run Prowler (needs AWS credentials in the environment; of little use on Floci)')
         string(name: 'ARGOCD_SERVER', defaultValue: '', description: 'Argo CD host:port reachable from this VM. Empty = skip the sync stage')
-        string(name: 'ARGOCD_APP',    defaultValue: 'staging-backend-manga2you', description: 'Argo CD application to sync')
+        string(name: 'ARGOCD_APP',    defaultValue: 'prod-backend', description: 'Argo CD application to sync')
         string(name: 'APP_DIR',       defaultValue: 'fast-api', description: 'Application folder (contains Dockerfile and tests)')
     }
 
@@ -265,22 +265,17 @@ pipeline {
                     }
                 }
 
-                // stage('Argo CD sync (optional)') {
-                //     when { expression { params.ARGOCD_SERVER?.trim() ? true : false } }
-                //     steps {
-                //         withCredentials([
-                //             string(credentialsId: 'ARGOCD_USERNAME', variable: 'ARGOCD_USERNAME'),
-                //             string(credentialsId: 'ARGOCD_PASSWORD', variable: 'ARGOCD_PASSWORD')
-                //         ]) {
-                //             sh '''
-                //                 argocd login "$ARGOCD_SERVER" --username "$ARGOCD_USERNAME" \
-                //                     --password "$ARGOCD_PASSWORD" --insecure --grpc-web
-                //                 argocd app sync "$ARGOCD_APP"
-                //                 argocd app wait "$ARGOCD_APP" --sync --health --timeout 300
-                //             '''
-                //         }
-                //     }
-                // }
+                stage('Argo CD sync') {
+                    steps {
+                        withCredentials([file(credentialsId: 'kube-config-for-staging', variable: 'KUBECONFIG')]) {
+                            sh '''
+                                kubectl config set-context --current --namespace=argocd
+                                argocd app sync "$ARGOCD_APP" --core
+                                argocd app wait "$ARGOCD_APP" --sync --health --timeout 300 --core
+                            '''
+                        }
+                    }
+                }
 
                 // // ------------------------------------------------------------------
                 // // 5. Compliance (never blocks the MVP: stage turns UNSTABLE on failure)
